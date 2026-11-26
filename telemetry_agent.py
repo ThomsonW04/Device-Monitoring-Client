@@ -5,6 +5,9 @@
 # a Raspberry Pi without installing packages.
 
 import hashlib
+import gzip
+import copy
+import shutil
 import json
 import logging
 import os
@@ -17,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from heapq import heappush, heapreplace
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from logging.handlers import SysLogHandler
@@ -29,7 +32,7 @@ from urllib.request import Request, urlopen
 
 # All device-specific settings belong in the EnvironmentFile specified here.
 CONFIG_PATH = Path(os.environ.get("AGV_MONITOR_CONFIG", "/etc/agv-monitor/telemetry.conf"))
-AGENT_VERSION = "1.4.4"
+AGENT_VERSION = "1.4.9"
 DEFAULTS = {
     "SERVER_URL": "https://10.54.168.27:5001/api/v1/telemetry",
     "DEVICE_TOKEN": "",
@@ -39,7 +42,7 @@ DEFAULTS = {
     "DISK_PATH": "/",
     "SPOOL_PATH": "/var/lib/agv-monitor/telemetry-spool.jsonl",
     "MAX_SPOOL_SAMPLES": "120960",  # seven days at the five-second default
-    "HTTP_TIMEOUT_SECONDS": "20",
+    "HTTP_TIMEOUT_SECONDS": "35",
     "SNAPSHOT_CPU_THRESHOLD_PERCENT": "95",
     "SNAPSHOT_MEMORY_THRESHOLD_PERCENT": "95",
     "SNAPSHOT_STORAGE_THRESHOLD_PERCENT": "90",
@@ -64,6 +67,10 @@ MAX_CATCHUP_BATCHES_PER_UPLOAD = 8
 SPOOL_SEGMENT_MAX_BYTES = 1_000_000
 NETWORK_INTERFACES = ("eth0",)
 STOP_REQUESTED = False
+SPOOL_LOCK = threading.RLock()
+UPLOAD_LOCK = threading.Lock()
+UPLOAD_REQUESTED = threading.Event()
+PENDING_AGENT_UPDATE = None
 SNAPSHOT_LOG_DIRECTORY = Path("/var/log")
 SNAPSHOT_LOG_PREFIX = "AGV-Monitor-"
 HEALTH_CACHE: dict[str, object] = {"updated_at": 0.0, "slow": {}}
@@ -77,10 +84,6 @@ SNAPSHOT_METRICS = {
     "eth0": ("eth0_percent", "SNAPSHOT_ETH0_THRESHOLD_PERCENT"),
     "Temperature": ("cpu_temp_c", "SNAPSHOT_TEMPERATURE_THRESHOLD_C"),
 }
-MAX_SNAPSHOT_TRANSPORT_BYTES = 64_000
-SNAPSHOT_TRUNCATION_NOTICE = (
-    "\n… snapshot upload truncated; see the local log for the complete content.\n"
-)
 BEARER_CREDENTIAL_PATTERN = re.compile(
     r"(?i)(\bauthorization\s*:\s*bearer\s+)[^\s,;]+"
 )
@@ -116,17 +119,73 @@ def redact_sensitive_values(content: str) -> str:
 
 
 def bounded_snapshot_content(content: str) -> str:
-    """Return a UTF-8-safe diagnostic attachment within the server's byte limit."""
-    encoded_content = content.encode("utf-8")
-    if len(encoded_content) <= MAX_SNAPSHOT_TRANSPORT_BYTES:
-        return content
-    content_limit = MAX_SNAPSHOT_TRANSPORT_BYTES - len(
-        SNAPSHOT_TRUNCATION_NOTICE.encode("utf-8")
-    )
-    return (
-        encoded_content[:content_limit].decode("utf-8", errors="ignore")
-        + SNAPSHOT_TRUNCATION_NOTICE
-    )
+    """Compatibility helper: never remove diagnostic bytes."""
+    return content
+
+
+def pending_diagnostic_directory(config: dict | None = None) -> Path:
+    spool = Path((config or load_config())["SPOOL_PATH"])
+    return spool.parent / "diagnostic-objects"
+
+
+def prepare_complete_diagnostic(snapshot: dict, config: dict) -> dict:
+    snapshot = snapshot.copy()
+    content = snapshot.get("content")
+    # Recover a previously shortened pending attachment from its original local file.
+    if content and "earlier snapshot content omitted" in content:
+        timestamp = datetime.fromisoformat(snapshot["captured_at"].replace("Z", "+00:00"))
+        original = SNAPSHOT_LOG_DIRECTORY / f"{SNAPSHOT_LOG_PREFIX}{timestamp.strftime('%Y%m%dT%H%M%S.%fZ')}.log"
+        if original.is_file():
+            content = original.read_text(encoding="utf-8")
+            LOG.info("Recovered complete diagnostic from %s", original)
+    if content is not None:
+        data = redact_sensitive_values(content).encode("utf-8")
+        digest = hashlib.sha256(data).hexdigest()
+        directory = pending_diagnostic_directory(config); directory.mkdir(parents=True, exist_ok=True)
+        path = directory / (digest + ".log")
+        if not path.exists():
+            temporary = path.with_suffix(".tmp")
+            with temporary.open("wb") as output:
+                output.write(data); output.flush(); os.fsync(output.fileno())
+            temporary.replace(path)
+        snapshot.pop("content", None)
+        snapshot["content_sha256"] = digest
+        snapshot["local_path"] = str(path)
+    return snapshot
+
+
+def diagnostic_request(config: dict, path: str, data: bytes | None = None, method: str = "GET", headers: dict | None = None) -> dict:
+    base = config["SERVER_URL"].rsplit("/telemetry", 1)[0]
+    request = Request(base + "/diagnostics/" + path, data=data, method=method,
+        headers={"Authorization": "Bearer " + config["DEVICE_TOKEN"], **(headers or {})})
+    with urlopen(request, timeout=float(config["HTTP_TIMEOUT_SECONDS"])) as response:
+        return json.loads(response.read())
+
+
+def upload_complete_diagnostic(config: dict, snapshot: dict) -> bool:
+    digest = snapshot["content_sha256"]
+    state = diagnostic_request(config, digest)
+    if state.get("complete"):
+        return True
+    path = Path(snapshot["local_path"])
+    if not path.is_file():
+        LOG.error("Pending full diagnostic %s is unavailable; retaining telemetry for recovery", digest)
+        return False
+    size = path.stat().st_size; uploaded = set(state.get("chunks", [])); index = 0
+    with path.open("rb") as source:
+        while data := source.read(256 * 1024):
+            if STOP_REQUESTED:
+                return False
+            if index not in uploaded:
+                diagnostic_request(config, f"{digest}/chunks/{index}", data=data, method="PUT",
+                    headers={"Content-Type": "application/octet-stream", "X-Chunk-SHA256": hashlib.sha256(data).hexdigest()})
+            index += 1
+    result = diagnostic_request(config, digest + "/complete",
+        data=json.dumps({"size_bytes": size, "chunk_count": index}).encode(), method="POST",
+        headers={"Content-Type": "application/json"})
+    if not result.get("complete") or result.get("sha256") != digest or result.get("source_bytes") != size:
+        raise OSError("Full diagnostic was not acknowledged with the expected checksum and size")
+    return True
 
 
 def load_config() -> dict[str, str]:
@@ -149,6 +208,9 @@ def load_config() -> dict[str, str]:
     ):
         if float(config[key]) <= 0:
             raise ValueError(f"{key} must be greater than zero")
+    # Keep legacy explicit timeouts above the server write deadline.
+    if float(config["HTTP_TIMEOUT_SECONDS"]) < 35:
+        config["HTTP_TIMEOUT_SECONDS"] = "35"
     if int(config["MAX_SPOOL_SAMPLES"]) <= 0:
         raise ValueError("MAX_SPOOL_SAMPLES must be greater than zero")
     if int(config["SNAPSHOT_LOG_RETENTION_DAYS"]) <= 0:
@@ -248,32 +310,34 @@ def process_cpu_output(
     transient_percent: float,
     system_cpu_percent: float,
     cpu_count: int,
-    limit: int = 40,
+    limit: int | None = None,
 ) -> str:
     """Format persistent and observed transient process CPU attribution."""
     lines = [
         "Persistent rows span the full alert interval; transient rows were observed in one-second samples.",
         "USER                 PID    PPID  NI STAT SYSTEM% CORE%  TICKS COMMAND",
     ]
-    for row in persistent_rows[:limit]:
+    displayed_persistent_rows = persistent_rows if limit is None else persistent_rows[:limit]
+    for row in displayed_persistent_rows:
         system_percent = float(row["system_percent"])
         lines.append(
             f"{str(row['user'])[:16]:<16} {int(row['pid']):>7} {int(row['ppid']):>7} "
             f"{int(row['nice']):>3} {str(row['state']):<4} {system_percent:>6.1f} "
             f"{system_percent * cpu_count:>5.1f} {int(row['tick_delta']):>6} {row['command']}"
         )
-    if len(persistent_rows) > limit:
+    if limit is not None and len(persistent_rows) > limit:
         lines.append(f"… {len(persistent_rows) - limit} lower-CPU processes omitted")
     if transient_rows:
         lines.extend(("", "OBSERVED NEW/SHORT-LIVED PROCESSES (PARTIAL INTERVAL CPU)"))
-        for row in transient_rows[:limit]:
+        displayed_transient_rows = transient_rows if limit is None else transient_rows[:limit]
+        for row in displayed_transient_rows:
             system_percent = float(row["system_percent"])
             lines.append(
                 f"{str(row['user'])[:16]:<16} {int(row['pid']):>7} {int(row['ppid']):>7} "
                 f"{int(row['nice']):>3} {str(row['state']):<4} {system_percent:>6.1f} "
                 f"{system_percent * cpu_count:>5.1f} {int(row['tick_delta']):>6} {row['command']}"
             )
-        if len(transient_rows) > limit:
+        if limit is not None and len(transient_rows) > limit:
             lines.append(f"… {len(transient_rows) - limit} lower-CPU processes omitted")
     unattributed = max(0.0, system_cpu_percent - persistent_percent - transient_percent)
     lines.extend((
@@ -516,6 +580,11 @@ def legacy_spool_state_path(spool_path: Path) -> Path:
 
 
 def append_sample(spool_path: Path, sample: dict, _maximum_samples: int) -> None:
+    with SPOOL_LOCK:
+        _append_sample_locked(spool_path, sample, _maximum_samples)
+
+
+def _append_sample_locked(spool_path: Path, sample: dict, _maximum_samples: int) -> None:
     """Append only to the active segment; never parse the backlog on collection."""
     segment_directory = spool_segment_directory(spool_path)
     segment_directory.mkdir(mode=0o750, parents=True, exist_ok=True)
@@ -530,6 +599,11 @@ def append_sample(spool_path: Path, sample: dict, _maximum_samples: int) -> None
 
 
 def rotate_active_spool(spool_path: Path) -> Path | None:
+    with SPOOL_LOCK:
+        return _rotate_active_spool_locked(spool_path)
+
+
+def _rotate_active_spool_locked(spool_path: Path) -> Path | None:
     """Close the current small segment so it can be uploaded then unlinked atomically."""
     active_path = active_spool_path(spool_path)
     if not active_path.exists() or not active_path.stat().st_size:
@@ -543,16 +617,17 @@ def spool_segments(spool_path: Path) -> list[Path]:
     segment_directory = spool_segment_directory(spool_path)
     if not segment_directory.exists():
         return []
-    return sorted(segment_directory.glob("segment-*.jsonl"))
+    return sorted(list(segment_directory.glob("segment-*.jsonl")) + list(segment_directory.glob("segment-*.jsonl.gz")))
 
 
 def read_segment(path: Path) -> list[dict]:
     samples: list[dict] = []
-    for line in path.read_bytes().splitlines():
+    data = gzip.decompress(path.read_bytes()) if path.suffix == ".gz" else path.read_bytes()
+    for line in data.splitlines():
         try:
             samples.append(json.loads(line))
         except json.JSONDecodeError:
-            LOG.warning("Ignoring corrupt telemetry spool line in %s", path.name)
+            raise ValueError(f"Corrupt telemetry spool line in {path}; preserved for recovery")
     return samples
 
 
@@ -575,9 +650,11 @@ def save_legacy_offset(spool_path: Path, offset: int) -> None:
 
 def read_legacy_batch(spool_path: Path, offset: int) -> tuple[list[dict], int, int]:
     """Read one bounded batch from a legacy spool, returning its next byte offset."""
-    file_size = spool_path.stat().st_size
     samples: list[dict] = []
-    with spool_path.open("rb") as spool:
+    opener = gzip.open if spool_path.suffix == ".gz" else open
+    with opener(spool_path, "rb") as spool:
+        spool.seek(0, os.SEEK_END)
+        file_size = spool.tell()
         spool.seek(min(offset, file_size))
         while len(samples) < MAX_BATCH_SIZE and spool.tell() < file_size:
             line = spool.readline()
@@ -586,8 +663,7 @@ def read_legacy_batch(spool_path: Path, offset: int) -> tuple[list[dict], int, i
             try:
                 sample = json.loads(line)
             except json.JSONDecodeError:
-                LOG.warning("Ignoring corrupt telemetry spool line in legacy spool")
-                continue
+                raise ValueError("Corrupt legacy telemetry spool line; original preserved for recovery")
             candidate = samples + [sample]
             if samples and len(json.dumps({"batch_id": str(uuid.uuid4()), "samples": candidate}).encode()) > MAX_UPLOAD_BYTES:
                 spool.seek(-len(line), os.SEEK_CUR)
@@ -858,8 +934,8 @@ def high_utilisation_metrics(sample: dict, thresholds: dict[str, float]) -> set[
     }
 
 
-def command_output(command: list[str], line_limit: int = 80) -> str:
-    """Capture a bounded command output for a diagnostic snapshot."""
+def command_output(command: list[str], line_limit: int | None = None) -> str:
+    """Capture command output, retaining its newest lines if a caller caps it."""
     try:
         completed = subprocess.run(
             command,
@@ -875,19 +951,21 @@ def command_output(command: list[str], line_limit: int = 80) -> str:
     if completed.stderr:
         output += f"\n[stderr]\n{completed.stderr}"
     lines = output.splitlines()
-    if len(lines) > line_limit:
-        lines = lines[:line_limit] + [f"… output limited to {line_limit} lines"]
+    if line_limit is not None and len(lines) > line_limit:
+        omitted = len(lines) - line_limit
+        lines = [f"… {omitted} earlier lines omitted"] + lines[-line_limit:]
     return "\n".join(lines) + "\n"
 
 
-def file_contents(path: Path, line_limit: int = 120) -> str:
-    """Read a kernel status file without allowing one large file to dominate a log."""
+def file_contents(path: Path, line_limit: int | None = None) -> str:
+    """Read a status file, retaining its newest lines if a caller caps it."""
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError as error:
         return f"Unable to read {path}: {error}\n"
-    if len(lines) > line_limit:
-        lines = lines[:line_limit] + [f"… output limited to {line_limit} lines"]
+    if line_limit is not None and len(lines) > line_limit:
+        omitted = len(lines) - line_limit
+        lines = [f"… {omitted} earlier lines omitted"] + lines[-line_limit:]
     return "\n".join(lines) + "\n"
 
 
@@ -940,7 +1018,7 @@ def emmc_lifetime_range(value: int | None) -> str | None:
 def emmc_health() -> dict[str, object]:
     """Read eMMC wear data using mmc-utils, with a kernel EXT_CSD fallback."""
     keys = ("PRE_EOL_INFO", "DEVICE_LIFE_TIME_EST_TYP_A", "DEVICE_LIFE_TIME_EST_TYP_B")
-    extcsd = command_output(["mmc", "extcsd", "read", "/dev/mmcblk0"], line_limit=160)
+    extcsd = command_output(["mmc", "extcsd", "read", "/dev/mmcblk0"])
     values: dict[str, int | None] = {}
     for key in keys:
         match = re.search(rf"{key}[^0-9A-Fa-f]*(0x[0-9A-Fa-f]+|[0-9]+)", extcsd)
@@ -985,6 +1063,13 @@ CRASH_CAPTURE_FILES = {
     ),
 }
 RAMOOPS_OVERLAY = "dtoverlay=ramoops,total-size=1048576,record-size=262144,console-size=262144"
+# systemd-pstore archives the kernel's live pstore records during boot. Check
+# the archive first: by the time telemetry starts, /sys/fs/pstore is normally
+# empty even though the crash evidence remains on disk.
+PSTORE_SOURCES: tuple[tuple[str, Path], ...] = (
+    ("systemd-pstore", Path("/var/lib/systemd/pstore")),
+    ("live-pstore", Path("/sys/fs/pstore")),
+)
 
 
 def enabled_setting(value: object) -> bool:
@@ -1087,21 +1172,135 @@ def enable_crash_capture() -> list[str]:
     return changed
 
 
-def crash_capture_status() -> dict[str, object]:
-    """Report configured and live crash-capture state plus bounded pstore evidence."""
-    expected_files = {str(path): path.exists() and path.read_text(encoding="utf-8", errors="replace") == content
-                      for path, content in CRASH_CAPTURE_FILES.items()}
-    boot_config = file_contents(Path("/boot/firmware/config.txt"), line_limit=400)
-    cmdline = file_contents(Path("/proc/cmdline"), line_limit=1)
-    pstore_records: list[dict[str, str]] = []
-    for record in sorted(Path("/sys/fs/pstore").glob("*"))[:20]:
-        if not record.is_file():
-            continue
+def pstore_evidence() -> list[dict[str, str]]:
+    """Return complete, redacted crash evidence from archived then live pstore."""
+    records: list[dict[str, str]] = []
+    seen_names: set[str] = set()
+    for source, directory in PSTORE_SOURCES:
         try:
-            pstore_records.append({"name": record.name, "content": redact_sensitive_values(record.read_text(encoding="utf-8", errors="replace")[:8_000])})
+            candidates = sorted(directory.rglob("*"))
         except OSError:
             continue
-    ramoops_active = any("ramoops" in line.lower() for line in command_output(["dmesg"], line_limit=400).splitlines())
+        for record in candidates:
+            if not record.is_file():
+                continue
+            try:
+                relative_name = str(record.relative_to(directory))
+            except ValueError:
+                relative_name = record.name
+            # A record can briefly exist in both locations while systemd-pstore
+            # is archiving it. The archive is deliberately preferred.
+            if relative_name in seen_names:
+                continue
+            try:
+                content = record.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            seen_names.add(relative_name)
+            records.append({
+                "name": relative_name,
+                "source": source,
+                "content": redact_sensitive_values(content),
+            })
+    return records
+
+
+def pstore_index() -> list[dict]:
+    records = []
+    for source, directory in PSTORE_SOURCES:
+        try:
+            candidates = directory.rglob("*")
+            for path in candidates:
+                if path.is_file():
+                    records.append({"name": path.name[:128], "source": source, "bytes": path.stat().st_size})
+                    if len(records) == 16:
+                        return records
+        except OSError:
+            continue
+    return records
+
+
+_panic_cache_key = None
+_panic_cache_value = {}
+
+
+def match_panic_boot(uptime: float, archived_at: float, boots: list[datetime]) -> datetime | None:
+    """Use adjacent boots only when both the archive time and uptime agree."""
+    matches = []
+    for boot, reboot in zip(boots, boots[1:]):
+        if abs(reboot.timestamp() - archived_at) > 120:
+            continue
+        estimate = boot + timedelta(seconds=uptime)
+        if 0 <= (reboot - estimate).total_seconds() <= 120:
+            matches.append(estimate)
+    return matches[0] if len(matches) == 1 else None
+
+
+def pstore_panic_summary() -> dict:
+    """Send compact panic metadata, refreshing it when the retained files change."""
+    global _panic_cache_key, _panic_cache_value
+    files = []
+    seen = set()
+    for _, directory in PSTORE_SOURCES:
+        for path in sorted(directory.rglob("*")):
+            if path.name in seen or not path.is_file() or path.suffix == ".z":
+                continue
+            try:
+                stat_result = path.stat()
+            except OSError:
+                continue
+            seen.add(path.name)
+            files.append((path, stat_result.st_mtime_ns, stat_result.st_size))
+    key = tuple(files)
+    if key == _panic_cache_key:
+        return _panic_cache_value
+    boots = set()
+    if files:
+        for line in command_output(["last", "-x", "-n", "200", "--time-format", "iso", "reboot"]).splitlines():
+            stamp = re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}", line)
+            if line.startswith("reboot ") and stamp:
+                try:
+                    boots.add(datetime.fromisoformat(stamp[0]))
+                except ValueError:
+                    pass
+    history = sorted(boots)
+    signatures = {}
+    latest_archive_ns = -1
+    latest_estimates = set()
+    complete = True
+    for path, mtime_ns, _ in files:
+        try:
+            with path.open(encoding="utf-8", errors="replace") as source:
+                for line in source:
+                    match = re.search(r"\[\s*(\d+(?:\.\d+)?)\]\s*(Kernel panic - not syncing:.*)", line)
+                    if match:
+                        signature = (float(match[1]), match[2].strip())
+                        estimate = match_panic_boot(signature[0], mtime_ns / 1e9, history)
+                        if estimate or signature not in signatures:
+                            signatures[signature] = estimate
+                        if mtime_ns > latest_archive_ns:
+                            latest_archive_ns = mtime_ns
+                            latest_estimates = {estimate}
+                        elif mtime_ns == latest_archive_ns:
+                            latest_estimates.add(estimate)
+        except OSError:
+            complete = False
+    result = {"count": len(signatures)} if files and complete else {}
+    if latest_estimates and None not in latest_estimates and complete:
+        result["last_estimated_at"] = max(latest_estimates).astimezone(timezone.utc).isoformat()
+    if complete:
+        _panic_cache_key, _panic_cache_value = key, result
+    return result
+
+
+def crash_capture_status() -> dict[str, object]:
+    """Report configured crash capture plus archived and live pstore evidence."""
+    expected_files = {str(path): path.exists() and path.read_text(encoding="utf-8", errors="replace") == content
+                      for path, content in CRASH_CAPTURE_FILES.items()}
+    boot_config = file_contents(Path("/boot/firmware/config.txt"))
+    cmdline = file_contents(Path("/proc/cmdline"))
+    pstore_records = pstore_index()
+    ramoops_active = Path("/sys/module/ramoops").exists() or Path("/sys/bus/platform/drivers/ramoops").is_dir()
     configured = all(expected_files.values()) and RAMOOPS_OVERLAY in boot_config and "psi=1" in cmdline.split()
     return {
         "configured": configured,
@@ -1114,6 +1313,7 @@ def crash_capture_status() -> dict[str, object]:
         "panic_policy_configured": expected_files[str(Path("/etc/sysctl.d/95-agv-crash-capture.conf"))],
         "watchdog_configured": expected_files[str(Path("/etc/systemd/system.conf.d/95-agv-watchdog.conf"))],
         "pstore_records": pstore_records,
+        "panic_summary": pstore_panic_summary(),
         "kernel_panic_detected": bool(pstore_records),
     }
 
@@ -1178,18 +1378,16 @@ def system_health(config: dict[str, str]) -> dict[str, object]:
     if time.monotonic() - float(HEALTH_CACHE["updated_at"]) >= float(config["SYSTEM_HEALTH_INTERVAL_SECONDS"]):
         HEALTH_CACHE["slow"] = {
             "emmc_health": emmc_health(),
-            "kernel_faults": command_output(
-                ["dmesg", "--level=err,warn,crit,alert,emerg"], line_limit=30
-            ).splitlines()[-30:],
-            "throttled": command_output(["vcgencmd", "get_throttled"], line_limit=2).strip(),
+            "kernel_faults": [],  # Full output belongs to complete diagnostic snapshots.
+            "throttled": command_output(["vcgencmd", "get_throttled"]).strip(),
             "storage_read_latency_ms": storage_read_latency_ms(config["STORAGE_PROBE_DEVICE"]),
-            "boot_id": file_contents(Path("/proc/sys/kernel/random/boot_id"), line_limit=1).strip(),
-            "previous_boot_kernel": command_output(["journalctl", "-b", "-1", "-k", "-n", "30"], line_limit=30).splitlines(),
+            "boot_id": file_contents(Path("/proc/sys/kernel/random/boot_id")).strip(),
+            "previous_boot_kernel": [],  # Captured once per boot, outside routine metrics.
             "crash_capture": crash_capture_status(),
         }
         HEALTH_CACHE["updated_at"] = time.monotonic()
     return {
-        "blocked_tasks": sorted(blocked)[:20],
+        "blocked_tasks": sorted(blocked)[:16],
         "blocked_task_count": len(blocked),
         "pi_control_blocked": "piControl I/O" in blocked,
         "filesystem_read_only": not os.access("/", os.W_OK),
@@ -1200,8 +1398,8 @@ def system_health(config: dict[str, str]) -> dict[str, object]:
     }
 
 
-def largest_files(path: str, limit: int = 30) -> list[tuple[int, str]]:
-    """Find the largest regular files on the monitored filesystem only."""
+def largest_files(path: str) -> list[tuple[int, str]]:
+    """List every regular file on the monitored filesystem only."""
     root = Path(path)
     try:
         filesystem_id = root.stat().st_dev
@@ -1219,15 +1417,12 @@ def largest_files(path: str, limit: int = 30) -> list[tuple[int, str]]:
             if metadata.st_dev != filesystem_id or not stat.S_ISREG(metadata.st_mode):
                 continue
             entry = (metadata.st_size, str(file_path))
-            if len(files) < limit:
-                heappush(files, entry)
-            elif entry[0] > files[0][0]:
-                heapreplace(files, entry)
+            files.append(entry)
     return sorted(files, reverse=True)
 
 
-def process_io_output(limit: int = 40) -> str:
-    """Return processes ranked by cumulative kernel-accounted read/write bytes."""
+def process_io_output() -> str:
+    """Return every process ranked by cumulative kernel-accounted read/write bytes."""
     processes: list[tuple[int, int, int, str, int, str]] = []
     for process_path in Path("/proc").iterdir():
         if not process_path.name.isdigit():
@@ -1255,7 +1450,7 @@ def process_io_output(limit: int = 40) -> str:
     lines = ["TOTAL BYTES       READ BYTES        WRITE BYTES       USER             PID  PROCESS"]
     for total_bytes, read_bytes, write_bytes, user, process_id, process_name in sorted(
         processes, reverse=True
-    )[:limit]:
+    ):
         lines.append(
             f"{total_bytes:>15,} {read_bytes:>15,} {write_bytes:>18,} "
             f"{user[:16]:<16} {process_id:>7}  {process_name}"
@@ -1277,7 +1472,10 @@ def cleanup_snapshot_logs(retention_days: int) -> None:
 
 def write_section(log_file, title: str, content: str) -> None:
     log_file.write(f"\n{'=' * 20} {title} {'=' * 20}\n")
-    log_file.write(redact_sensitive_values(content).rstrip() + "\n")
+    redacted = redact_sensitive_values(content)
+    log_file.write(redacted)
+    if not redacted.endswith("\n"):
+        log_file.write("\n")
 
 
 def write_snapshot(
@@ -1351,7 +1549,7 @@ def write_snapshot(
             )
             write_section(log_file, "TOP MEMORY PROCESSES", command_output([
                 "ps", "-eo", "user:16,pid,ppid,ni,stat,pcpu,pmem,rss,vsz,etime,comm", "--sort=-pmem"
-            ], line_limit=41))
+            ]))
             write_section(log_file, "MEMORY AT SNAPSHOT TIME", file_contents(Path("/proc/meminfo")))
             write_section(log_file, "MEMORY SUMMARY AT SNAPSHOT TIME", command_output(["free", "-h"]))
             write_section(log_file, "DISK SPACE AT SNAPSHOT TIME", command_output(["df", "-h", disk_path]))
@@ -1361,7 +1559,14 @@ def write_snapshot(
             write_section(log_file, "NETWORK COUNTERS (CUMULATIVE)", file_contents(Path("/proc/net/dev")))
             write_section(log_file, "ETH0 DETAILS", command_output(["ip", "-s", "link", "show", "eth0"]))
             write_section(log_file, "KERNEL TASK STATES", command_output(["ps", "-eo", "pid,stat,wchan:32,comm"]))
-            write_section(log_file, "KERNEL/MMC WARNINGS", command_output(["dmesg", "--level=err,warn,crit,alert,emerg"]))
+            write_section(log_file, "COMPLETE CURRENT KERNEL LOG", command_output(["dmesg"]))
+            write_section(log_file, "COMPLETE PREVIOUS-BOOT KERNEL JOURNAL", command_output(["journalctl", "-b", "-1", "-k", "--no-pager"]))
+            records = pstore_evidence()
+            pstore_text = "\n\n".join(
+                f"--- {record['source']}: {record['name']} ---\n{record['content']}"
+                for record in records
+            )
+            write_section(log_file, "COMPLETE PSTORE EVIDENCE", pstore_text)
             write_section(log_file, "NETWORK SOCKET SUMMARY", command_output(["ss", "-s"]))
             write_section(log_file, "RASPBERRY PI THERMAL STATUS", command_output([
                 "vcgencmd", "get_throttled"
@@ -1373,13 +1578,13 @@ def write_snapshot(
                 ) or "No regular files found."
                 write_section(log_file, "LARGEST FILES", file_list)
         content = log_path.read_text(encoding="utf-8", errors="replace")
-        content = bounded_snapshot_content(content)
+        content = redact_sensitive_values(content)
         LOG.warning("Wrote high-utilisation diagnostic snapshot to %s", log_path)
-        return {
+        return prepare_complete_diagnostic({
             "captured_at": timestamp.isoformat(),
             "triggered_metrics": sorted(triggered),
             "content": content,
-        }
+        }, load_config())
     except OSError as error:
         LOG.error("Unable to write high-utilisation diagnostic snapshot: %s", error)
     return None
@@ -1387,7 +1592,22 @@ def write_snapshot(
 
 def send_telemetry_batch(config: dict[str, str], samples: list[dict]) -> bool:
     """Send one already-bounded batch and apply the acknowledged server state."""
-    payload = json.dumps({"batch_id": str(uuid.uuid4()), "samples": samples}).encode()
+    pending_paths = set()
+    transport_samples = copy.deepcopy(samples)
+    try:
+        for sample in transport_samples:
+            extra = sample.get("extra", {})
+            snapshot = extra.get("diagnostic_snapshot")
+            if snapshot:
+                snapshot = prepare_complete_diagnostic(snapshot, config)
+                if not upload_complete_diagnostic(config, snapshot):
+                    return False
+                pending_paths.add(snapshot.pop("local_path", ""))
+                extra["diagnostic_snapshot"] = snapshot
+    except (HTTPError, URLError, OSError, ValueError, KeyError) as error:
+        LOG.warning("Full diagnostic upload deferred; original retained: %s", error)
+        return False
+    payload = json.dumps({"batch_id": str(uuid.uuid4()), "samples": transport_samples}).encode()
     request = Request(
         config["SERVER_URL"], payload,
         headers={"Authorization": "Bearer " + config["DEVICE_TOKEN"], "Content-Type": "application/json"},
@@ -1404,6 +1624,9 @@ def send_telemetry_batch(config: dict[str, str], samples: list[dict]) -> bool:
     except (URLError, OSError) as error:
         LOG.warning("Telemetry upload deferred: %s", error)
         return False
+    for pending in pending_paths:
+        if pending:
+            Path(pending).unlink(missing_ok=True)
     LOG.info("Uploaded %s telemetry samples", len(samples))
     update_directive = response_payload.get("agent_update", {})
     apply_server_directives(config, response_payload)
@@ -1412,11 +1635,21 @@ def send_telemetry_batch(config: dict[str, str], samples: list[dict]) -> bool:
             "Server reports telemetry-agent %s is available; checking update now",
             update_directive.get("latest_version", "newer"),
         )
-        install_agent_update(config, update_directive)
+        global PENDING_AGENT_UPDATE
+        PENDING_AGENT_UPDATE = update_directive
     return True
 
 
 def upload(config: dict[str, str]) -> bool:
+    if not UPLOAD_LOCK.acquire(timeout=2):
+        return False
+    try:
+        return _upload_locked(config)
+    finally:
+        UPLOAD_LOCK.release()
+
+
+def _upload_locked(config: dict[str, str]) -> bool:
     """Drain a bounded amount of telemetry without repeatedly rewriting a backlog."""
     spool_path = Path(config["SPOOL_PATH"])
     sent_batches = 0
@@ -1424,19 +1657,44 @@ def upload(config: dict[str, str]) -> bool:
     # Upload the newest data first, so a historic recovery never makes the
     # dashboard stale.  A successful segment is deleted rather than compacted.
     current_segment = rotate_active_spool(spool_path)
-    if current_segment is not None:
-        samples = read_segment(current_segment)
-        if samples and not send_telemetry_batch(config, samples):
-            return False
-        current_segment.unlink(missing_ok=True)
-        sent_batches += 1
+    def send_segment(segment):
+        nonlocal sent_batches
+        while not STOP_REQUESTED and sent_batches < MAX_CATCHUP_BATCHES_PER_UPLOAD:
+            offset = load_legacy_offset(segment)
+            try:
+                samples, next_offset, size = read_legacy_batch(segment, offset)
+            except ValueError as error:
+                LOG.error("%s", error)
+                return False
+            if not samples:
+                if next_offset >= size:
+                    segment.unlink(missing_ok=True)
+                    legacy_spool_state_path(segment).unlink(missing_ok=True)
+                    return True
+                return False
+            if not send_telemetry_batch(config, samples):
+                return False
+            save_legacy_offset(segment, next_offset)
+            sent_batches += 1
+            if next_offset >= size:
+                segment.unlink(missing_ok=True)
+                legacy_spool_state_path(segment).unlink(missing_ok=True)
+                return True
+        return True
+
+    if current_segment is not None and not send_segment(current_segment):
+        return False
 
     # Existing 1.4.3 queues can be hundreds of MiB.  Preserve them in place and
     # advance a durable byte offset only after each acknowledged request.
     legacy_path = legacy_spool_path(spool_path)
     while not STOP_REQUESTED and legacy_path.exists() and sent_batches < MAX_CATCHUP_BATCHES_PER_UPLOAD:
         offset = load_legacy_offset(spool_path)
-        samples, next_offset, file_size = read_legacy_batch(legacy_path, offset)
+        try:
+            samples, next_offset, file_size = read_legacy_batch(legacy_path, offset)
+        except ValueError as error:
+            LOG.error("%s", error)
+            return False
         if not samples:
             if next_offset >= file_size:
                 legacy_path.unlink(missing_ok=True)
@@ -1457,12 +1715,70 @@ def upload(config: dict[str, str]) -> bool:
     for segment_path in spool_segments(spool_path):
         if STOP_REQUESTED or sent_batches >= MAX_CATCHUP_BATCHES_PER_UPLOAD:
             break
-        samples = read_segment(segment_path)
-        if samples and not send_telemetry_batch(config, samples):
+        if not send_segment(segment_path):
             return False
-        segment_path.unlink(missing_ok=True)
-        sent_batches += 1
     return True
+
+
+def compress_closed_segment(path: Path) -> int:
+    """Lossless space recovery; preserve every unacknowledged sample and offset."""
+    raw = path.read_bytes()
+    packed = gzip.compress(raw, compresslevel=1, mtime=0)
+    if len(packed) >= len(raw):
+        return 0
+    if gzip.decompress(packed) != raw:
+        raise OSError("Spool compression verification failed; original retained")
+    target = path.with_suffix(path.suffix + ".gz")
+    temporary = target.with_suffix(target.suffix + ".tmp")
+    with temporary.open("wb") as output:
+        output.write(packed); output.flush(); os.fsync(output.fileno())
+    temporary.replace(target)
+    state = legacy_spool_state_path(path)
+    if state.exists():
+        state.replace(legacy_spool_state_path(target))
+    path.unlink()
+    return len(raw) - len(packed)
+
+
+def spool_compression_worker(config):
+    """Recover full disks without deleting pending telemetry or stopping sampling."""
+    while not STOP_REQUESTED:
+        try:
+            usage = shutil.disk_usage(config["DISK_PATH"])
+            if usage.used / usage.total >= 0.90:
+                recovered = 0
+                for path in spool_segments(Path(config["SPOOL_PATH"])):
+                    if STOP_REQUESTED:
+                        break
+                    if path.suffix == ".gz":
+                        continue
+                    with UPLOAD_LOCK:
+                        if path.exists():
+                            recovered += compress_closed_segment(path)
+                    time.sleep(0.02)
+                    usage = shutil.disk_usage(config["DISK_PATH"])
+                    if usage.used / usage.total < 0.80:
+                        break
+                if recovered:
+                    LOG.warning("Recovered %s bytes by verified lossless spool compression; pending data preserved", recovered)
+        except (OSError, ValueError):
+            LOG.exception("Spool compression deferred; original queued data retained")
+        for _ in range(60):
+            if STOP_REQUESTED:
+                return
+            time.sleep(1)
+
+
+def upload_worker(config: dict[str, str]) -> None:
+    """Network waits must never pause metric collection."""
+    while not STOP_REQUESTED:
+        if not UPLOAD_REQUESTED.wait(timeout=1.0):
+            continue
+        UPLOAD_REQUESTED.clear()
+        try:
+            upload(config)
+        except Exception:
+            LOG.exception("Upload deferred; durable telemetry and complete diagnostics retained")
 
 
 def stop_handler(_signum: int, _frame: object) -> None:
@@ -1470,7 +1786,24 @@ def stop_handler(_signum: int, _frame: object) -> None:
     STOP_REQUESTED = True
 
 
+def boot_evidence_pending(config):
+    path = Path(config["SPOOL_PATH"]).parent / "boot-evidence.json"
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    try:
+        return path, boot_id, json.loads(path.read_text()).get("boot_id") != boot_id
+    except (OSError, ValueError):
+        return path, boot_id, True
+
+
+def acknowledge_boot_capture(path, boot_id):
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("w") as output:
+        json.dump({"boot_id": boot_id}, output); output.flush(); os.fsync(output.fileno())
+    tmp.replace(path)
+
+
 def main() -> int:
+    global PENDING_AGENT_UPDATE
     config = load_config()
     complete_pending_update(config)
     if enabled_setting(config["CRASH_CAPTURE_AUTO_ENABLE"]):
@@ -1493,6 +1826,7 @@ def main() -> int:
     window_process_totals: dict[tuple[int, int], dict[str, int | str | float]] = {}
     window_samples: list[dict] = []
     active_high_metrics: set[str] = set()
+    boot_evidence_path, boot_id, boot_pending = boot_evidence_pending(config)
     thresholds = snapshot_thresholds(config)
     retention_days = int(config["SNAPSHOT_LOG_RETENTION_DAYS"])
     cleanup_snapshot_logs(retention_days)
@@ -1501,7 +1835,12 @@ def main() -> int:
     # CPU and network utilisation are rates. Wait for the first full telemetry
     # window before upload so the dashboard never receives a baseline 0/—.
     next_upload = next_sample
+    threading.Thread(target=upload_worker, args=(config,), name="telemetry-uploader", daemon=True).start()
+    threading.Thread(target=spool_compression_worker, args=(config,), name="telemetry-spool-compression", daemon=True).start()
     while not STOP_REQUESTED:
+        if PENDING_AGENT_UPDATE is not None:
+            directive, PENDING_AGENT_UPDATE = PENDING_AGENT_UPDATE, None
+            install_agent_update(config, directive)
         now = time.monotonic()
         if now >= next_internal_sample:
             try:
@@ -1554,9 +1893,12 @@ def main() -> int:
                     if health.get("filesystem_read_only"):
                         high_metrics.add("Filesystem read-only")
                     newly_high_metrics = high_metrics - active_high_metrics
+                    snapshot = None
+                    if boot_pending:
+                        newly_high_metrics.add("Boot diagnostics")
                     if newly_high_metrics:
                         snapshot = write_snapshot(
-                            high_metrics,
+                            high_metrics | ({"Boot diagnostics"} if boot_pending else set()),
                             sample,
                             process_cpu_rows,
                             process_cpu_accounted_percent,
@@ -1571,6 +1913,9 @@ def main() -> int:
                             sample["extra"]["diagnostic_snapshot"] = snapshot
                     active_high_metrics = high_metrics
                     append_sample(Path(config["SPOOL_PATH"]), sample, int(config["MAX_SPOOL_SAMPLES"]))
+                    if boot_pending and snapshot:
+                        acknowledge_boot_capture(boot_evidence_path, boot_id)
+                        boot_pending = False
                     window_start_cpu = previous_cpu
                     window_start_processes = previous_processes
                     window_process_totals = {}
@@ -1584,7 +1929,7 @@ def main() -> int:
             if next_internal_sample <= now:
                 next_internal_sample = now + internal_sample_every
         if now >= next_upload:
-            upload(config)
+            UPLOAD_REQUESTED.set()
             thresholds = snapshot_thresholds(config)
             retention_days = int(config["SNAPSHOT_LOG_RETENTION_DAYS"])
             next_upload += upload_every
